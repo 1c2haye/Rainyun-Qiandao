@@ -288,10 +288,14 @@ def compute_similarity(img1_path, img2_path):
 
 CAP_MODAL_SELECTOR = ".cap-captcha-dialog"
 
-# 穿透 Cap 组件的 Shadow DOM 点击验证按钮
+# 穿透 Cap 组件的 Shadow DOM 点击验证按钮，并记录成功后的 token
 CAP_CLICK_JS = """
 const w = document.querySelector('cap-widget');
 if (!w || !w.shadowRoot) return false;
+if (!w.__tokenHooked) {
+    w.__tokenHooked = true;
+    w.addEventListener('solve', () => { window.__capToken = w.token || null; });
+}
 const t = w.shadowRoot.querySelector('.captcha-trigger');
 if (!t || t.hasAttribute('disabled')) return false;
 t.click();
@@ -316,7 +320,14 @@ def solve_cap_captcha(max_wait=90):
         dialogs = [d for d in driver.find_elements(By.CSS_SELECTOR, CAP_MODAL_SELECTOR)
                    if d.is_displayed()]
         if not dialogs:
-            logger.info("人机验证通过")
+            try:
+                token = driver.execute_script("return window.__capToken || null")
+            except Exception:
+                token = None
+            if token:
+                logger.info("人机验证通过（已获取 Cap token）")
+            else:
+                logger.warning("人机验证弹窗已关闭，但未获取到 Cap token")
             return True
     raise TimeoutException("人机验证未在限定时间内通过")
 
@@ -359,6 +370,30 @@ def handle_daily_checkin():
         close_daily_checkin_modal()
         return "unavailable"
     logger.info("选择今日奖励：500 积分")
+    # 记录 /user/tasks 接口的请求与响应，便于排查签到失败原因
+    try:
+        driver.execute_script("""
+            if (!window.__taskHooked) {
+                window.__taskHooked = true;
+                window.__taskLogs = [];
+                const XO = XMLHttpRequest.prototype.open, XS = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.open = function(m, u) { this.__m = m; this.__u = u; return XO.apply(this, arguments); };
+                XMLHttpRequest.prototype.send = function(b) {
+                    if (this.__u && String(this.__u).includes('/user/tasks')) {
+                        this.addEventListener('loadend', () => {
+                            window.__taskLogs.push({
+                                status: this.status,
+                                req: String(b || '').slice(0, 400),
+                                resp: String(this.responseText || '').slice(0, 800)
+                            });
+                        });
+                    }
+                    return XS.apply(this, arguments);
+                };
+            }
+        """)
+    except Exception:
+        pass
     reward.click()
 
     try:
@@ -366,13 +401,60 @@ def handle_daily_checkin():
     except TimeoutException:
         logger.warning("点击奖励后未出现人机验证弹窗，继续等待签到结果")
 
-    # 签到成功后组件会移除奖励按钮（isDone 后 v-if 不再渲染）
-    WebDriverWait(driver, 30, poll_frequency=0.5).until(
-        EC.invisibility_of_element_located(
-            (By.CSS_SELECTOR, "button.daily-check-in__reward")))
-    logger.info("签到成功，已领取 500 积分")
+    # 等待签到结果：优先识别页面 toast（$bvToast 渲染在 .toast-body）
+    success = False
+    error_text = ""
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        toasts = [t.text.strip() for t in driver.find_elements(By.CSS_SELECTOR, ".toast-body")
+                  if t.is_displayed() and t.text.strip()]
+        if any("签到成功" in t for t in toasts):
+            success = True
+            break
+        errors = [t for t in toasts
+                  if any(k in t for k in ("失败", "错误", "验证", "频繁", "过期", "异常", "非法", "签到"))]
+        if errors:
+            error_text = " | ".join(errors)
+            break
+        # 兜底判定：标题变为“今日已签到”且奖励按钮已消失
+        titles = driver.find_elements(By.CSS_SELECTOR, ".daily-check-in__title")
+        if (titles and "已签到" in titles[0].text
+                and not driver.find_elements(By.CSS_SELECTOR, "button.daily-check-in__reward")):
+            success = True
+            break
+        time.sleep(0.5)
+
     close_daily_checkin_modal()
-    return "success"
+
+    # 页面状态兜底校验：刷新后看任务卡片是否已完成
+    if not success:
+        try:
+            driver.get("https://app.rainyun.com/account/reward/earn")
+            wait.until(EC.presence_of_element_located((By.TAG_NAME, 'body')))
+            time.sleep(3)
+            cards = driver.find_elements(By.CSS_SELECTOR, "button.daily-check-in-task")
+            if cards and "已完成" in cards[0].text:
+                logger.info("页面已显示‘每日签到’完成")
+                success = True
+        except Exception:
+            pass
+
+    if success:
+        logger.info("签到成功，已领取 500 积分")
+        return "success"
+
+    if "已签到" in error_text or "已完成" in error_text:
+        logger.info(f"今日已签到：{error_text}")
+        return "already_done"
+
+    logger.error(f"签到未确认成功，页面提示: {error_text or '无'}")
+    try:
+        task_logs = driver.execute_script("return (window.__taskLogs || []).slice(-5)")
+        if task_logs:
+            logger.error(f"签到接口返回: {task_logs}")
+    except Exception:
+        pass
+    return "failed"
 
 
 def sign_in_account(user, pwd, debug=False, headless=False):
