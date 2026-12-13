@@ -16,6 +16,7 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.webdriver import WebDriver
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.wait import WebDriverWait
 
@@ -286,6 +287,164 @@ def compute_similarity(img1_path, img2_path):
         return 0.0, 0
 
 
+
+# ================== 2026-12 雨云签到逻辑改版适配 ==================
+# 改版后：任务行显示“每日签到 去签到/已完成”，点击后弹窗二选一（500积分 / 抽奖券×1），
+# 选完可能再弹“人机验证”。旧版依赖的“领取奖励”链接与固定 XPath 已失效。
+POINTS_JS = r"""
+(() => {
+  const t = document.body.innerText || "";
+  let m = t.match(/([\d,]{2,})\s*分\s*≈/);
+  if (!m) m = t.match(/([\d,]{2,})\s*分/);
+  return m ? parseInt(m[1].replace(/,/g, ""), 10) : 0;
+})()
+"""
+
+
+def _short(text):
+    return " ".join((text or "").split())
+
+
+def get_points(driver):
+    try:
+        return int(driver.execute_script(POINTS_JS) or 0)
+    except Exception:
+        return 0
+
+
+def _parent(el):
+    try:
+        return el.find_element(By.XPATH, "..")
+    except Exception:
+        return None
+
+
+def _page_has(driver, keywords):
+    try:
+        body = _short(driver.find_element(By.TAG_NAME, "body").text)
+    except Exception:
+        return False
+    return any(k in body for k in keywords)
+
+
+def click_el(driver, el):
+    try:
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+        time.sleep(1)
+        el.click()
+    except Exception:
+        driver.execute_script("arguments[0].click();", el)
+
+
+def locate_checkin_row(driver):
+    """定位“每日签到”整行（文本形如：每日签到 去签到 积分或抽奖券）"""
+    for marker in ("去签到", "已完成"):
+        xp = ("//*[contains(.,'每日签到') and contains(.,'%s')"
+              " and not(contains(.,'绑定手机'))]" % marker)
+        els = driver.find_elements(By.XPATH, xp)
+        if els:
+            el = els[-1]  # 最内层容器即任务行
+            return el, _short(el.text)
+    return None, ""
+
+
+def choose_reward(driver):
+    """在签到弹窗中选择“500 积分”（确定性奖励，不走抽奖券流程）"""
+    els = driver.find_elements(
+        By.XPATH, "//*[contains(.,'可提现') and contains(.,'积分') and not(contains(.,'抽奖券'))]")
+    for el in reversed(els):
+        try:
+            if not el.is_displayed():
+                continue
+            text = _short(el.text)
+            logger.info(f"检测到积分奖励卡片：{text}")
+            for node in (el, _parent(el)):
+                if node is None:
+                    continue
+                click_el(driver, node)
+                time.sleep(1.5)
+                if _page_has(driver, ["人机验证", "今日已签到", "签到成功"]):
+                    return True
+            return False
+        except Exception as e:
+            logger.error(f"选择奖励出错: {e}")
+    logger.warning("未找到“500积分”奖励卡片")
+    return False
+
+
+def pass_human_verify(driver, wait):
+    """处理签到后的人机验证：点确认 -> 如有腾讯滑块则识别"""
+    clicked = False
+    for xp in ["//*[contains(text(),'点击以确认')]", "//*[contains(text(),'点击验证')]",
+               "//*[contains(text(),'点击以验证')]"]:
+        for el in driver.find_elements(By.XPATH, xp):
+            if el.is_displayed():
+                click_el(driver, el)
+                clicked = True
+                time.sleep(2)
+                break
+        if clicked:
+            break
+    if not clicked:
+        logger.warning("未找到人机验证按钮，跳过")
+    try:
+        WebDriverWait(driver, 8, poll_frequency=0.25).until(
+            EC.presence_of_element_located((By.ID, "tcaptcha_iframe_dy")))
+        wait.until(EC.frame_to_be_available_and_switch_to_it((By.ID, "tcaptcha_iframe_dy")))
+        logger.info("签到人机验证需要滑块，开始识别")
+        process_captcha()
+        driver.switch_to.default_content()
+    except TimeoutException:
+        driver.switch_to.default_content()
+        logger.info("人机验证无需滑块，继续")
+
+
+def do_checkin(driver, wait):
+    """执行一次签到，返回 (是否成功, 说明)"""
+    driver.get("https://app.rainyun.com/account/reward/earn")
+    row, row_text = None, ""
+    for _ in range(20):                      # 最多等 20s 让任务列表渲染出来
+        row, row_text = locate_checkin_row(driver)
+        if row is not None:
+            break
+        time.sleep(1)
+    if row is None:
+        return False, "赚取积分页未出现“每日签到”任务，页面结构可能再次变更"
+    logger.info(f"每日签到行状态：{row_text}")
+
+    if "去签到" not in row_text:
+        return True, "今日已签到（已完成），跳过"
+
+    click_el(driver, row)
+    logger.info("已点击“去签到”，等待奖励弹窗")
+    time.sleep(2)
+
+    try:
+        WebDriverWait(driver, 15, poll_frequency=0.3).until(
+            EC.visibility_of_element_located((By.XPATH, "//*[contains(text(),'选择今日奖励')]")))
+        logger.info("签到弹窗已出现：选择今日奖励")
+    except TimeoutException:
+        logger.warning("未出现“选择今日奖励”弹窗")
+
+    if not choose_reward(driver):
+        logger.warning("奖励卡片未点中，继续尝试确认状态")
+
+    if _page_has(driver, ["人机验证"]):
+        logger.info("触发人机验证")
+        pass_human_verify(driver, wait)
+
+    for _ in range(20):
+        if _page_has(driver, ["今日已签到", "签到成功", "已领取"]):
+            try:
+                driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+            except Exception:
+                pass
+            return True, "签到成功，已领取 500 积分"
+        time.sleep(1)
+
+    return False, "签到未能确认成功（可能人机验证未通过）"
+
+
 def sign_in_account(user, pwd, debug=False, headless=False):
     timeout = 15
     driver = None
@@ -349,88 +508,16 @@ def sign_in_account(user, pwd, debug=False, headless=False):
             logger.info("登录成功！")
             logger.info("正在转到赚取积分页")
             
-            # --- 修复5：给点击操作增加稳定性 ---
-            for _ in range(3):
-                try:
-                    driver.get("https://app.rainyun.com/account/reward/earn")
-                    wait.until(EC.presence_of_element_located((By.TAG_NAME, 'body')))
-                    time.sleep(3)
-
-                    try:
-                        # 限定在“每日签到”这一行查找对应的按钮/状态，避免其它行干扰
-                        claim_btns = driver.find_elements(By.XPATH, "//span[contains(text(),'每日签到')]/following::a[contains(@href,'/account/reward/earn')][1]")
-                        if any(el.is_displayed() for el in claim_btns):
-                            logger.info("检测到‘每日签到’行的‘领取奖励’，进入签到流程")
-                        else:
-                            completed = driver.find_elements(By.XPATH, "//span[contains(text(),'每日签到')]/following::span[contains(text(),'已完成')][1]")
-                            if any(el.is_displayed() for el in completed):
-                                logger.info("‘每日签到’显示已完成，跳过当前账号")
-                                try:
-                                    points_raw = driver.find_element(By.XPATH, '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-                                    current_points = int(''.join(re.findall(r'\d+', points_raw)))
-                                except:
-                                    current_points = 0
-                                return True, user, current_points, None
-                    except Exception:
-                        pass
-
-                    strategies = [
-                        (By.XPATH, '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a'),
-                        (By.XPATH, '//a[contains(@href, "earn") and contains(text(), "赚取")]'),
-                        (By.CSS_SELECTOR, 'a[href*="earn"]')
-                    ]
-                    
-                    earn = None
-                    for by, selector in strategies:
-                        try:
-                            earn = wait.until(EC.element_to_be_clickable((by, selector)))
-                            break
-                        except: continue
-                    
-                    if earn:
-                        driver.execute_script("arguments[0].scrollIntoView(true);", earn)
-                        time.sleep(1)
-                        logger.info("点击赚取积分")
-                        driver.execute_script("arguments[0].click();", earn)
-                        
-                        # --- 核心修复：点击后等待，确保验证码 iframe 有时间加载 ---
-                        logger.info("等待验证码加载（如果有）...")
-                        
-                        try:
-                            WebDriverWait(driver, 15, poll_frequency=0.25).until(
-                                EC.visibility_of_element_located((By.ID, "tcaptcha_iframe_dy"))
-                            )
-                            wait.until(EC.frame_to_be_available_and_switch_to_it((By.ID, "tcaptcha_iframe_dy")))
-                            logger.info("处理验证码")
-                            process_captcha()
-                            driver.switch_to.default_content()
-                        except TimeoutException:
-                            logger.info("未触发验证码，继续")
-                            driver.switch_to.default_content()
-                        except Exception as e:
-                            logger.error(f"验证码处理过程出错: {e}")
-                            driver.switch_to.default_content()
-                        
-                        logger.info("赚取积分操作完成")
-                        break
-                    else:
-                        driver.refresh()
-                        time.sleep(3)
-                except Exception as e:
-                    logger.error(f"出错: {e}")
-                    time.sleep(3)
-            
             driver.implicitly_wait(5)
-            # 简单的积分获取（不对比，保持原逻辑）
-            try:
-                points_raw = driver.find_element(By.XPATH, '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-                current_points = int(''.join(re.findall(r'\d+', points_raw)))
+            done, msg = do_checkin(driver, wait)
+            logger.info(msg)
+
+            current_points = get_points(driver)
+            if current_points:
                 logger.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
-            except:
-                current_points = 0
-                
+
             logger.info("任务执行成功！")
-            return True, user, current_points, None
+            return bool(done), user, current_points, (None if done else msg)
         else:
             return False, user, 0, "登录失败"
 
@@ -455,7 +542,7 @@ if __name__ == "__main__":
     det = None
     wait = None
 
-    ver = "2.2 (Fix)"
+    ver = "2.3 (2026-12 奖励二选一)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")
