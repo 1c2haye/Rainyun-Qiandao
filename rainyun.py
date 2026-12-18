@@ -372,8 +372,73 @@ def choose_reward(driver):
     return False
 
 
+def _click_cap_widget(driver):
+    """雨云的人机验证是 Cap 组件 <cap-widget>，“点击验证”在它的 open shadow DOM 里，
+    普通 XPath/find_element 只能看到 light DOM，所以必须进 shadowRoot 再点。"""
+    try:
+        host = driver.find_element(By.CSS_SELECTOR, "cap-widget")
+    except Exception:
+        return False
+    try:
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", host)
+    except Exception:
+        pass
+    time.sleep(0.5)
+    info = driver.execute_script(
+        """
+        const w = arguments[0];
+        const sr = w.shadowRoot;
+        if (!sr) return null;
+        const t = sr.querySelector('.captcha-trigger') || sr.querySelector('.captcha') || sr.firstElementChild;
+        if (!t) return null;
+        const hr = w.getBoundingClientRect(), tr = t.getBoundingClientRect();
+        return {dx: Math.round(tr.left + tr.width / 2 - (hr.left + hr.width / 2)),
+                dy: Math.round(tr.top + tr.height / 2 - (hr.top + hr.height / 2)),
+                text: (t.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 20)};
+        """,
+        host,
+    )
+    if not info:
+        logger.warning("cap-widget 未暴露 shadowRoot 触发区")
+        return False
+    logger.info(f"定位到 Cap 验证区「{info.get('text')}」，偏移({info['dx']},{info['dy']})，开始点击")
+    try:
+        # 用真实鼠标点击（isTrusted=true），Cap 的点击/工作量证明更认这种输入
+        ActionChains(driver).move_to_element_with_offset(host, info["dx"], info["dy"]).click().perform()
+        return True
+    except Exception as e:
+        logger.warning(f"ActionChains 点击 Cap 失败({e})，改用 JS click")
+    try:
+        driver.execute_script(
+            """
+            const sr = arguments[0].shadowRoot;
+            const t = sr && (sr.querySelector('.captcha-trigger') || sr.querySelector('.captcha'));
+            if (t) t.click();
+            """,
+            host,
+        )
+        return True
+    except Exception as e:
+        logger.error(f"JS click Cap 也失败: {e}")
+        return False
+
+
 def pass_human_verify(driver, wait):
-    """处理签到后的人机验证：点确认 -> 如有腾讯滑块则识别"""
+    """处理签到后的人机验证：Cap 点击验证（shadow DOM）为主，腾讯滑块/文本按钮兜底"""
+    if _click_cap_widget(driver):
+        # Cap 是工作量证明，一般 1~10 秒；轮询等成功或弹窗关闭
+        for _ in range(35):
+            time.sleep(1)
+            if _page_has(driver, ["今日已签到", "签到成功", "已领取"]):
+                logger.info("人机验证通过")
+                return
+            if not _page_has(driver, ["人机验证"]):
+                logger.info("人机验证弹窗已关闭")
+                return
+        logger.warning("Cap 验证 35 秒内未确认通过")
+        return
+
+    # ---- 兜底：light DOM 的文字按钮（旧版腾讯验证用） ----
     clicked = False
     for xp in ["//*[contains(text(),'点击以确认')]", "//*[contains(text(),'点击验证')]",
                "//*[contains(text(),'点击以验证')]"]:
@@ -516,7 +581,10 @@ def sign_in_account(user, pwd, debug=False, headless=False):
             if current_points:
                 logger.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
 
-            logger.info("任务执行成功！")
+            if done:
+                logger.info("签到任务完成！")
+            else:
+                logger.error(f"签到任务未完成：{msg}")
             return bool(done), user, current_points, (None if done else msg)
         else:
             return False, user, 0, "登录失败"
@@ -542,7 +610,7 @@ if __name__ == "__main__":
     det = None
     wait = None
 
-    ver = "2.3 (2026-12 奖励二选一)"
+    ver = "2.4 (支持 Cap 人机验证)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")
@@ -592,3 +660,7 @@ if __name__ == "__main__":
         logger.info("统一通知发送成功")
     except Exception as e:
         logger.error(f"发送通知失败: {e}")
+
+    if success_count < total_count:
+        logger.error(f"存在未完成签到的账户（{total_count - success_count}/{total_count}），退出码设为 1 以便在 Actions 中标红")
+        sys.exit(1)
